@@ -251,7 +251,14 @@ function buildDynamicRoutings(rows) {
 
   const routings = {};
 
-  Object.entries(workOrderMap).forEach(([gd, gdRows]) => {
+  Object.entries(workOrderMap).forEach(([gd, rawGdRows]) => {
+    // Sắp xếp theo thời gian tăng dần để thứ tự công đoạn luôn đúng dù file xuất mới-trước hay cũ-trước
+    const gdRows = [...rawGdRows].sort((a, b) => {
+      const tA = new Date(a['录单日期'] || a['开工时间'] || 0).getTime();
+      const tB = new Date(b['录单日期'] || b['开工时间'] || 0).getTime();
+      return tA - tB;
+    });
+
     const nextOps = {};
     const inDegree = {};
     const allOps = new Set();
@@ -310,6 +317,88 @@ function buildDynamicRoutings(rows) {
 }
 
 // -------------------------------------------------------------
+// QUANTITY & OPERATION AGGREGATION HELPERS
+// -------------------------------------------------------------
+function parseQty(val) {
+  if (val === undefined || val === null || val === '') return 0;
+  if (typeof val === 'number') return Number.isFinite(val) ? Math.round(val) : 0;
+  const cleaned = String(val).replace(/,/g, '').trim();
+  const parsed = parseFloat(cleaned);
+  return Number.isFinite(parsed) ? Math.round(parsed) : 0;
+}
+
+function opsMatch(a, b) {
+  const x = (a || '').trim();
+  const y = (b || '').trim();
+  if (!x || !y) return false;
+  return x === y || x.includes(y) || y.includes(x);
+}
+
+function aggregateDispatchOps(rows) {
+  const sortedRows = [...rows].sort((a, b) => {
+    const tA = new Date(a['录单日期'] || a['开工时间'] || 0).getTime();
+    const tB = new Date(b['录单日期'] || b['开工时间'] || 0).getTime();
+    if (tA !== tB) return tA - tB;
+    return (a._rowNum || 0) - (b._rowNum || 0);
+  });
+
+  const opMap = {};
+  const opList = [];
+
+  sortedRows.forEach(r => {
+    const op = (r['报工工序'] || '').trim();
+    if (!op) return;
+    if (!opMap[op]) {
+      const entry = {
+        op,
+        rows: [],
+        totalGood: 0,
+        totalDefect: 0,
+        totalConsumed: 0,
+        transferableGood: 0,
+        warehouseGood: 0,
+        warehouseRows: [],
+        nextOps: new Set(),
+        rowNums: [],
+        tickets: []
+      };
+      opMap[op] = entry;
+      opList.push(entry);
+    }
+
+    const entry = opMap[op];
+    const good = parseQty(r['良品数']);
+    const defect = parseQty(r['不良待判数']);
+    const warehouse = (r['仓库'] || '').trim();
+    const nextOp = (r['下一工序'] || '').trim();
+    const ticketNo = (r['报工单号'] || '').trim();
+
+    entry.rows.push(r);
+    entry.totalGood += good;
+    entry.totalDefect += defect;
+    entry.totalConsumed += good + defect;
+    if (warehouse) {
+      entry.warehouseGood += good;
+      entry.warehouseRows.push(r);
+    } else {
+      entry.transferableGood += good;
+    }
+    if (nextOp) entry.nextOps.add(nextOp);
+    entry.rowNums.push(r._rowNum);
+    if (ticketNo) entry.tickets.push(ticketNo);
+  });
+
+  function findAgg(targetOp) {
+    const t = (targetOp || '').trim();
+    if (!t) return null;
+    if (opMap[t]) return opMap[t];
+    return opList.find(item => opsMatch(item.op, t)) || null;
+  }
+
+  return { opMap, opList, findAgg };
+}
+
+// -------------------------------------------------------------
 // CORE ANOMALY DETECTION ENGINE (KHÔNG HARDCODE)
 // -------------------------------------------------------------
 function processData(rows) {
@@ -317,6 +406,7 @@ function processData(rows) {
   const anomalies = [];
   const dispatchMap = {};
   const batchMap = {};
+  const dispatchOpAgg = {};
 
   // 1. Phân nhóm Lệnh phái công & Lô sản xuất
   rows.forEach((r, idx) => {
@@ -343,34 +433,95 @@ function processData(rows) {
     }
   });
 
-  // 2. Học động chuỗi Routing công nghệ cho từng Đơn hàng
+  // 2. Học động chuỗi Routing công nghệ cho từng Đơn hàng & cộng dồn từng công đoạn theo PGD
   const { workOrderMap, routings } = buildDynamicRoutings(rows);
+  Object.entries(dispatchMap).forEach(([pNo, group]) => {
+    dispatchOpAgg[pNo] = aggregateDispatchOps(group.rows);
+  });
 
-  // --- RULE B: Duplicate Process Entry in Same Dispatch (Trùng lặp công đoạn - Hoàn toàn động) ---
+  // Helper tìm công đoạn đầu vào (liền trước) của một công đoạn trong cùng PGD
+  function findPrevAggForOp(pNo, currAgg) {
+    const aggData = dispatchOpAgg[pNo];
+    if (!aggData) return null;
+
+    // Ưu tiên công đoạn khai báo 下一工序 trỏ thẳng sang currAgg.op
+    const directPrev = aggData.opList.find(prev =>
+      prev.op !== currAgg.op &&
+      Array.from(prev.nextOps).some(n => opsMatch(n, currAgg.op))
+    );
+    if (directPrev) return directPrev;
+
+    // Fallback theo thứ tự routing động của đơn hàng
+    const gd = dispatchMap[pNo]?.gd;
+    const routing = routings[gd] || [];
+    const currIdx = routing.findIndex(step => opsMatch(step, currAgg.op));
+    if (currIdx > 0) {
+      for (let i = currIdx - 1; i >= 0; i--) {
+        const candidate = aggData.findAgg(routing[i]);
+        if (candidate && candidate.op !== currAgg.op) return candidate;
+      }
+    }
+    return null;
+  }
+
+  // --- RULE B: Duplicate Ticket / Excess Over-Report (Cho phép tách phiếu cộng dồn hợp lệ, chỉ bắt khi trùng phiếu hoặc cộng dồn vượt đầu vào) ---
+  const duplicateHandledOps = new Set();
+
   Object.entries(dispatchMap).forEach(([pNo, group]) => {
     if (!pNo || pNo === 'Trống') return;
-    const opOccurrences = {};
+    const aggData = dispatchOpAgg[pNo];
 
-    group.rows.forEach(r => {
-      const op = (r['报工工序'] || '').trim();
-      if (!op) return;
-      if (!opOccurrences[op]) opOccurrences[op] = [];
-      opOccurrences[op].push(r);
-    });
+    aggData.opList.forEach(currAgg => {
+      const list = currAgg.rows;
+      if (list.length <= 1) return;
 
-    Object.entries(opOccurrences).forEach(([op, list]) => {
-      if (list.length > 1) {
-        const rowsStr = list.map(x => `Dòng #${x._rowNum} (${x['良品数']} cái)`).join(', ');
+      // Kiểm tra xem có trùng chính xác số phiếu báo công (报工单号) không
+      const ticketCounts = {};
+      const dupTickets = new Set();
+      list.forEach(x => {
+        const t = (x['报工单号'] || '').trim();
+        if (!t) return;
+        ticketCounts[t] = (ticketCounts[t] || 0) + 1;
+        if (ticketCounts[t] > 1) dupTickets.add(t);
+      });
+
+      const prevAgg = findPrevAggForOp(pNo, currAgg);
+      const hasPrev = Boolean(prevAgg);
+      const isOverPrev = hasPrev && currAgg.totalConsumed > prevAgg.totalGood;
+
+      // Nếu các phiếu tách hợp lệ và tổng tiêu hao cộng dồn <= công đoạn trước -> HỢP LỆ (ví dụ 200 + 100 = 300)
+      if (dupTickets.size === 0 && !isOverPrev) return;
+
+      const rowsStr = list
+        .map(x => `Dòng #${x._rowNum} (${x['报工单号'] || 'Trống'}: ${parseQty(x['良品数'])} đạt${parseQty(x['不良待判数']) > 0 ? ' + ' + parseQty(x['不良待判数']) + ' phế' : ''})`)
+        .join(', ');
+
+      duplicateHandledOps.add(`${pNo}::${currAgg.op}`);
+
+      if (dupTickets.size > 0) {
         anomalies.push({
-          id: `D-${pNo}-${op}`,
+          id: `D-${pNo}-${currAgg.op}`,
           rowNum: list[0]._rowNum,
           pNo,
-          op,
+          op: currAgg.op,
           category: 'duplicate',
           severity: 'critical',
-          title: `Báo trùng công đoạn (${list.length} lần)`,
-          detail: `Lệnh phái công ${pNo} bị ghi nhận công đoạn "${op}" tới ${list.length} lần: ${rowsStr}.`,
-          recommendation: 'Hủy dòng báo công thừa hoặc gộp đúng sản lượng vào 1 phiếu duy nhất.'
+          title: `Trùng số phiếu báo công tại "${currAgg.op}" (${Array.from(dupTickets).join(', ')})`,
+          detail: `Lệnh ${pNo} có ${list.length} dòng cho công đoạn "${currAgg.op}" bị trùng mã phiếu (${Array.from(dupTickets).join(', ')}): ${rowsStr}. Tổng cộng dồn: ${currAgg.totalConsumed} con.`,
+          recommendation: 'Xóa dòng nhập trùng mã phiếu báo công.'
+        });
+      } else if (isOverPrev) {
+        const excess = currAgg.totalConsumed - prevAgg.totalGood;
+        anomalies.push({
+          id: `D-${pNo}-${currAgg.op}`,
+          rowNum: list[0]._rowNum,
+          pNo,
+          op: currAgg.op,
+          category: 'duplicate',
+          severity: 'critical',
+          title: `Báo trùng / Cộng dồn vượt mức công đoạn trước (+${excess} con)`,
+          detail: `Lệnh ${pNo} báo ${list.length} lần tại "${currAgg.op}" (${rowsStr}), cộng dồn tổng tiêu hao = ${currAgg.totalConsumed} con (${currAgg.totalGood} đạt + ${currAgg.totalDefect} phế), vượt quá đầu vào từ bước "${prevAgg.op}" (${prevAgg.totalGood} con đạt) là ${excess} con.`,
+          recommendation: `Kiểm tra các phiếu tách của ${pNo} tại "${currAgg.op}": hủy phiếu báo thừa hoặc giảm số lượng sao cho tổng cộng dồn không vượt quá ${prevAgg.totalGood} con.`
         });
       }
     });
@@ -383,13 +534,13 @@ function processData(rows) {
     const routing = routings[gd] || [];
     if (routing.length < 2) return;
 
-    // Các công đoạn đã ghi nhận trong lệnh PGD này
-    const recordedOps = new Set(group.rows.map(r => (r['报工工序'] || '').trim()));
+    const aggData = dispatchOpAgg[pNo];
+    const recordedOps = Array.from(new Set(group.rows.map(r => (r['报工工序'] || '').trim()).filter(Boolean)));
 
     // Xác định vị trí công đoạn xa nhất đã hoàn thành trong chuỗi Routing chuẩn
     let maxStepIdx = -1;
     routing.forEach((step, idx) => {
-      if (Array.from(recordedOps).some(o => o.includes(step) || step.includes(o))) {
+      if (recordedOps.some(o => opsMatch(o, step))) {
         maxStepIdx = Math.max(maxStepIdx, idx);
       }
     });
@@ -399,7 +550,7 @@ function processData(rows) {
       const skippedSteps = [];
       for (let i = 0; i < maxStepIdx; i++) {
         const expectedStep = routing[i];
-        const isDone = Array.from(recordedOps).some(o => o.includes(expectedStep) || expectedStep.includes(o));
+        const isDone = recordedOps.some(o => opsMatch(o, expectedStep));
         if (!isDone) {
           skippedSteps.push(expectedStep);
         }
@@ -421,13 +572,13 @@ function processData(rows) {
 
       // Kiểm tra lệnh bị dừng dang dở giữa chừng mà không có công đoạn tiếp theo
       const isLastStep = maxStepIdx === routing.length - 1;
-      const lastRecordedRow = group.rows[group.rows.length - 1];
-      const hasNextOp = (lastRecordedRow['下一工序'] || '').trim();
+      const furthestAgg = aggData ? aggData.findAgg(routing[maxStepIdx]) : null;
+      const hasNextOp = furthestAgg ? furthestAgg.nextOps.size > 0 : false;
 
       if (!isLastStep && !hasNextOp && maxStepIdx < routing.length - 2) {
         anomalies.push({
           id: `BP-TRUNC-${pNo}`,
-          rowNum: group.rows[0]._rowNum,
+          rowNum: furthestAgg ? furthestAgg.rowNums[0] : group.rows[0]._rowNum,
           pNo,
           op: routing[maxStepIdx],
           category: 'bypass',
@@ -440,81 +591,258 @@ function processData(rows) {
     }
   });
 
-  // --- RULE E1: Step-to-Step Quantity Over-consumption / Defect Re-entry (Tiêu hao vượt mức đầu vào - ĐỘNG 100%) ---
+  // --- RULE E1: Step-to-Step Aggregated Quantity Check (Cộng dồn từng công đoạn trong 1 tờ PGD - ĐỘNG 100%) ---
   const overConsumedEvents = [];
 
   Object.entries(dispatchMap).forEach(([pNo, group]) => {
     if (!pNo || pNo === 'Trống') return;
+    const aggData = dispatchOpAgg[pNo];
+    const comparedPairs = new Set();
 
-    // Sắp xếp các dòng theo trình tự thời gian
-    const sortedRows = [...group.rows].sort((a, b) => {
-      const tA = new Date(a['录单日期'] || a['开工时间'] || 0).getTime();
-      const tB = new Date(b['录单日期'] || b['开工时间'] || 0).getTime();
-      return tA - tB;
+    aggData.opList.forEach(prevAgg => {
+      prevAgg.nextOps.forEach(nextOpName => {
+        const currAgg = aggData.findAgg(nextOpName);
+        if (!currAgg || currAgg.op === prevAgg.op) return;
+
+        const pairKey = `${prevAgg.op}::${currAgg.op}`;
+        if (comparedPairs.has(pairKey)) return;
+        comparedPairs.add(pairKey);
+
+        const prevGood = prevAgg.totalGood;
+        const currGood = currAgg.totalGood;
+        const currDefect = currAgg.totalDefect;
+        const currConsumed = currAgg.totalConsumed;
+
+        const currRowsDesc = currAgg.rows.length > 1
+          ? `${currAgg.rows.map(x => `${parseQty(x['良品数'])}`).join(' + ')} = ${currGood} đạt`
+          : `${currGood} đạt`;
+        const prevRowsDesc = prevAgg.rows.length > 1
+          ? `${prevAgg.rows.map(x => `${parseQty(x['良品数'])}`).join(' + ')} = ${prevGood} đạt`
+          : `${prevGood} đạt`;
+
+        if (currConsumed > prevGood) {
+          const excess = currConsumed - prevGood;
+          overConsumedEvents.push({
+            pNo,
+            rowNum: currAgg.rowNums[0],
+            ticketNo: currAgg.tickets.join(', ') || '--',
+            opPrev: prevAgg.op,
+            opCurr: currAgg.op,
+            prevGood,
+            currGood,
+            currDefect,
+            excess,
+            batch: (currAgg.rows[0]['生产批次'] || prevAgg.rows[0]['生产批次'] || '').trim(),
+            gd: group.gd
+          });
+
+          // Nếu RULE B chưa báo trùng cho cặp cộng dồn nhiều dòng này thì báo Q-OVER
+          if (!duplicateHandledOps.has(`${pNo}::${currAgg.op}`)) {
+            anomalies.push({
+              id: `Q-OVER-${pNo}-${currAgg.op}`,
+              rowNum: currAgg.rowNums[0],
+              pNo,
+              op: currAgg.op,
+              category: 'quantity',
+              severity: 'critical',
+              title: `Tiêu hao vượt mức bàn giao từ công đoạn trước (+${excess} con)`,
+              detail: `Công đoạn "${currAgg.op}" (Dòng #${currAgg.rowNums.join(', #')}, Phiếu ${currAgg.tickets.join(', ') || '--'}) báo cộng dồn ${currConsumed} con (${currRowsDesc}${currDefect > 0 ? ' + ' + currDefect + ' phế' : ''}), nhưng bước liền trước "${prevAgg.op}" chỉ bàn giao ${prevRowsDesc}. Tiêu hao vượt quá ${excess} con.`,
+              recommendation: `Kiểm tra phiếu ${currAgg.tickets.join(', ') || '--'}: Nếu ${currDefect} con phế đã được báo ở bước trước thì sửa Bất lương về 0, hoặc điều chỉnh Lương phẩm để tổng cộng dồn không vượt quá ${prevGood}.`
+            });
+          }
+        } else if (currGood > prevGood) {
+          const inflate = currGood - prevGood;
+          anomalies.push({
+            id: `Q-INFLATE-${pNo}-${currAgg.op}`,
+            rowNum: currAgg.rowNums[0],
+            pNo,
+            op: currAgg.op,
+            category: 'quantity',
+            severity: 'critical',
+            title: `Lương phẩm tự nhiên tăng thêm so với công đoạn trước (+${inflate} con)`,
+            detail: `Bước "${currAgg.op}" báo cộng dồn ${currRowsDesc}, trong khi bước trước "${prevAgg.op}" chỉ có ${prevRowsDesc}.`,
+            recommendation: `Kiểm tra lại số lượng thực tế kiểm đếm trên chuyền và điều chỉnh tổng cộng dồn không vượt quá ${prevGood} con.`
+          });
+        } else if (currConsumed < prevGood) {
+          const shortfall = prevGood - currConsumed;
+          anomalies.push({
+            id: `Q-SHORT-${pNo}-${currAgg.op}`,
+            rowNum: currAgg.rowNums[0],
+            pNo,
+            op: currAgg.op,
+            category: 'quantity',
+            severity: 'warning',
+            title: `Chưa báo đủ sản lượng so với công đoạn trước (-${shortfall} con)`,
+            detail: `Lệnh ${pNo} ở bước trước "${prevAgg.op}" đạt ${prevRowsDesc}, nhưng sang bước "${currAgg.op}" (Dòng #${currAgg.rowNums.join(', #')}) mới báo tiêu hao ${currConsumed} con (${currRowsDesc}${currDefect > 0 ? ' + ' + currDefect + ' phế' : ''}). Còn ${shortfall} con chưa báo công hoặc thất thoát chưa rõ nguyên nhân.`,
+            recommendation: `Kiểm tra xem còn ${shortfall} con dở dang chưa báo công tại "${currAgg.op}" hay bị thiếu/hỏng chưa nhập vào cột Bất lương.`
+          });
+        }
+      });
     });
-
-    for (let i = 0; i < sortedRows.length; i++) {
-      const rPrev = sortedRows[i];
-      const nextOpName = (rPrev['下一工序'] || '').trim();
-      if (!nextOpName) continue;
-
-      // Tìm dòng công đoạn kế tiếp tương ứng
-      const rCurr = sortedRows.find((x, idx) => idx > i && (x['报工工序'] || '').trim().includes(nextOpName));
-      if (!rCurr) continue;
-
-      const prevGood = parseInt(rPrev['良品数'], 10) || 0;
-      const currGood = parseInt(rCurr['良品数'], 10) || 0;
-      const currDefect = parseInt(rCurr['不良待判数'], 10) || 0;
-      const currConsumed = currGood + currDefect;
-
-      if (currConsumed > prevGood) {
-        const excess = currConsumed - prevGood;
-        overConsumedEvents.push({
-          pNo,
-          rowNum: rCurr._rowNum,
-          ticketNo: rCurr['报工单号'],
-          opPrev: rPrev['报工工序'],
-          opCurr: rCurr['报工工序'],
-          prevGood,
-          currGood,
-          currDefect,
-          excess,
-          batch: (rCurr['生产批次'] || rPrev['生产批次'] || '').trim(),
-          gd: rCurr['工单号']
-        });
-
-        anomalies.push({
-          id: `Q-OVER-${pNo}-${rCurr._rowNum}`,
-          rowNum: rCurr._rowNum,
-          pNo,
-          op: rCurr['报工工序'],
-          category: 'quantity',
-          severity: 'critical',
-          title: `Tiêu hao vượt mức bàn giao từ công đoạn trước (+${excess} con)`,
-          detail: `Công đoạn "${rCurr['报工工序']}" (Dòng #${rCurr._rowNum}, Phiếu ${rCurr['报工单号']}) báo tiêu hao ${currConsumed} con (${currGood} đạt + ${currDefect} phế), nhưng bước liền trước "${rPrev['报工工序']}" chỉ bàn giao ${prevGood} con đạt. Tiêu hao vượt quá ${excess} con khiến thâm hụt số lượng của cả lô/lệnh.`,
-          recommendation: `Kiểm tra phiếu ${rCurr['报工单号']}: Nếu ${currDefect} con phế đã được báo ở công đoạn trước thì phải sửa cột Bất lương về 0, hoặc giảm Lương phẩm tương ứng để tổng tiêu hao không vượt quá ${prevGood}.`
-        });
-      } else if (currGood > prevGood) {
-        anomalies.push({
-          id: `Q-INFLATE-${pNo}-${rCurr._rowNum}`,
-          rowNum: rCurr._rowNum,
-          pNo,
-          op: rCurr['报工工序'],
-          category: 'quantity',
-          severity: 'critical',
-          title: `Lương phẩm tự nhiên tăng thêm so với công đoạn trước (+${currGood - prevGood} con)`,
-          detail: `Bước "${rCurr['报工工序']}" báo ${currGood} con đạt, trong khi bước trước "${rPrev['报工工序']}" chỉ có ${prevGood} con đạt. Hàng hóa không thể tự tăng số lượng khi chưa có lệnh bổ sung.`,
-          recommendation: `Kiểm tra lại số lượng thực tế kiểm đếm trên chuyền và điều chỉnh về đúng ${prevGood} con.`
-        });
-      }
-    }
   });
 
-  // --- RULE E2: Batch / Pool WIP Deficit on Next Step (Thâm hụt hạn ngạch Lô chung - ĐỘNG 100%) ---
+  // --- RULE E2A: Work-Order Transfer Pool & Warehouse Diversion (Quỹ 转交数/结存数 toàn Đơn hàng & Lỗi nhập kho giữa chừng - ĐỘNG 100%) ---
+  const gdRowMap = {};
+  Object.values(dispatchMap).forEach(group => {
+    group.rows.forEach(rowObj => {
+      const gd = (rowObj['工单号'] || rowObj['物料类别'] || rowObj['物料编码'] || 'CHUNG').trim();
+      if (!gdRowMap[gd]) gdRowMap[gd] = [];
+      gdRowMap[gd].push(rowObj);
+    });
+  });
+
+  const poolDeficitCovered = new Set();
+  const poolCheckedByGd = new Set();
+
+  Object.entries(gdRowMap).forEach(([gd, gdRows]) => {
+    if (!gd || gd === 'Trống') return;
+    const routing = routings[gd] || [];
+
+    // Xây danh sách cặp chuyển tiếp (fromOp -> toOp) trong cùng đơn hàng
+    const gdOpPairs = {};
+    gdRows.forEach(r => {
+      const op = (r['报工工序'] || '').trim();
+      const nextOp = (r['下一工序'] || '').trim();
+      if (op && nextOp) {
+        const key = `${op} -> ${nextOp}`;
+        if (!gdOpPairs[key]) gdOpPairs[key] = { fromOp: op, toOp: nextOp };
+      }
+    });
+
+    Object.values(gdOpPairs).forEach(pair => {
+      const allFromRows = gdRows.filter(r => opsMatch(r['报工工序'], pair.fromOp));
+      const nonWarehouseFromRows = allFromRows.filter(r => !(r['仓库'] || '').trim());
+      const divertedRows = allFromRows.filter(r => (r['仓库'] || '').trim() !== '');
+      const toRows = gdRows.filter(r => opsMatch(r['报工工序'], pair.toOp));
+
+      const isActiveTransition = nonWarehouseFromRows.length > 0 || toRows.length > 0;
+      if (!isActiveTransition) return;
+
+      // 1) Bắt lỗi nhập kho ở bước trung gian làm tụt 转交数 sang công đoạn kế tiếp
+      const divertedDetails = [];
+      divertedRows.forEach(dRow => {
+        const dPno = (dRow['派工单号'] || '').trim() || 'KHÔNG CÓ MÃ PGD';
+        const wh = (dRow['仓库'] || '').trim();
+        const dGood = parseQty(dRow['良品数']);
+        const dDefect = parseQty(dRow['不良待判数']);
+        const samePnoToAgg = dispatchOpAgg[dPno]?.findAgg(pair.toOp);
+        const samePnoToConsumed = samePnoToAgg ? samePnoToAgg.totalConsumed : 0;
+
+        divertedDetails.push({
+          pNo: dPno,
+          rowNum: dRow._rowNum,
+          ticketNo: (dRow['报工单号'] || '--').trim(),
+          creator: (dRow['创建人'] || '--').trim(),
+          warehouse: wh,
+          good: dGood,
+          defect: dDefect,
+          samePnoToConsumed
+        });
+
+        anomalies.push({
+          id: `Q-DIVERT-${dPno}-${dRow._rowNum}`,
+          rowNum: dRow._rowNum,
+          pNo: dPno,
+          op: pair.fromOp,
+          category: 'quantity',
+          severity: 'critical',
+          title: `Nhập kho "${wh}" tại bước trung gian làm mất ${dGood.toLocaleString()} con chuyển giao (转交数)`,
+          detail: `Lệnh ${dPno} (Dòng #${dRow._rowNum}, Phiếu ${dRow['报工单号'] || '--'}, Người tạo: ${dRow['创建人'] || '--'}) tại công đoạn "${pair.fromOp}" đã nhập ${dGood.toLocaleString()} con vào kho "${wh}" thay vì chuyển giao trực tiếp sang "${pair.toOp}".${samePnoToConsumed > 0 ? ` Đáng chú ý: chính lệnh ${dPno} sau đó vẫn báo công ${samePnoToConsumed.toLocaleString()} con ở "${pair.toOp}", khiến quỹ 结存数 của đơn ${gd} bị âm/hụt ${dGood.toLocaleString()} con cho các lệnh báo sau!` : ''}`,
+          recommendation: `Kiểm tra phiếu ${dRow['报工单号'] || '--'} (${dPno}): hủy nhập kho "${wh}" hoặc chuyển kho về công đoạn "${pair.toOp}" để khôi phục ${dGood.toLocaleString()} con vào 转交数.`
+        });
+      });
+
+      // 2) Tính quỹ 转交数 / 结存数 của bước toOp trên toàn đơn hàng 工单号
+      const transferableToNext = nonWarehouseFromRows.reduce((acc, r) => acc + parseQty(r['良品数']), 0);
+      const totalToConsumed = toRows.reduce((acc, r) => acc + parseQty(r['良品数']) + parseQty(r['不良待判数']), 0);
+      const poolAvailable = transferableToNext - totalToConsumed; // Tương ứng cột 结存数 trên ERP
+
+      const toStepIdx = routing.findIndex(s => opsMatch(s, pair.toOp));
+
+      // Tìm tất cả PGD trong đơn đã qua fromOp nhưng chưa báo đủ toOp (và không phải PGD đã nhảy cóc qua toOp)
+      const pnosInFrom = Array.from(new Set(allFromRows.map(r => (r['派工单号'] || '').trim()).filter(Boolean)));
+      const pendingList = [];
+
+      pnosInFrom.forEach(pNo => {
+        const aggData = dispatchOpAgg[pNo];
+        if (!aggData) return;
+        const fromAgg = aggData.findAgg(pair.fromOp);
+        if (!fromAgg || fromAgg.totalGood <= 0) return;
+
+        const toAgg = aggData.findAgg(pair.toOp);
+        const toDone = toAgg ? toAgg.totalConsumed : 0;
+        const needed = fromAgg.totalGood - toDone;
+        if (needed <= 0) return;
+
+        // Nếu chưa báo toOp nhưng đã làm các bước sau toOp thì là Nhảy cóc (RULE C), không tính là đang chờ toOp
+        if (toDone === 0 && toStepIdx >= 0) {
+          const hasStepAfterTo = routing.slice(toStepIdx + 1).some(laterStep => Boolean(aggData.findAgg(laterStep)));
+          if (hasStepAfterTo) return;
+        }
+
+        pendingList.push({
+          pNo,
+          rowNum: fromAgg.rowNums[0],
+          fromGood: fromAgg.totalGood,
+          toDone,
+          needed
+        });
+      });
+
+      const totalPendingNeeded = pendingList.reduce((acc, item) => acc + item.needed, 0);
+      if (toRows.length > 0 || divertedRows.length > 0) {
+        poolCheckedByGd.add(`${gd}::${pair.toOp}`);
+      }
+
+      if (pendingList.length > 0 && poolAvailable < totalPendingNeeded && (toRows.length > 0 || divertedRows.length > 0)) {
+        const totalDeficit = totalPendingNeeded - poolAvailable;
+        const pendingNames = pendingList.map(p => `${p.pNo} (${p.needed} con)`).join(', ');
+
+        // Xác định nguyên nhân gây thâm hụt quỹ: nhập kho giữa chừng hoặc báo tiêu hao vượt mức
+        const culpritParts = [];
+        divertedDetails.forEach(d => {
+          culpritParts.push(`lệnh ${d.pNo} (Dòng #${d.rowNum}, Phiếu ${d.ticketNo}) nhập ${d.good} con vào kho "${d.warehouse}"`);
+        });
+        overConsumedEvents
+          .filter(e => e.gd === gd && opsMatch(e.opCurr, pair.toOp))
+          .forEach(e => {
+            culpritParts.push(`lệnh ${e.pNo} (Dòng #${e.rowNum}, Phiếu ${e.ticketNo}) báo tiêu hao vượt ${e.excess} con`);
+          });
+        const culpritText = culpritParts.length > 0 ? ` Nguyên nhân: ${culpritParts.join('; ')}.` : '';
+
+        pendingList.forEach(item => {
+          poolDeficitCovered.add(`${item.pNo}::${pair.toOp}`);
+          const shortVsPool = Math.max(0, item.needed - Math.max(0, poolAvailable));
+          const divertCulprit = divertedDetails[0];
+          const overCulprit = overConsumedEvents.find(e => e.gd === gd && opsMatch(e.opCurr, pair.toOp));
+
+          let recText = `Kiểm tra lại quỹ 转交数 của đơn ${gd} tại công đoạn "${pair.toOp}" để bổ sung ${totalDeficit.toLocaleString()} con còn thiếu.`;
+          if (divertCulprit) {
+            recText = `Hủy nhập kho "${divertCulprit.warehouse}" ở phiếu ${divertCulprit.ticketNo} (${divertCulprit.pNo}) để trả lại ${divertCulprit.good.toLocaleString()} con vào 转交数 cho "${pair.toOp}".`;
+          } else if (overCulprit) {
+            recText = `Điều chỉnh phiếu ${overCulprit.ticketNo} của lệnh ${overCulprit.pNo} để hoàn trả ${overCulprit.excess} con vào quỹ đơn ${gd}.`;
+          }
+
+          anomalies.push({
+            id: `Q-DEFICIT-${item.pNo}-${pair.toOp}`,
+            rowNum: item.rowNum,
+            pNo: item.pNo,
+            op: `${pair.fromOp} ➔ ${pair.toOp}`,
+            category: 'quantity',
+            severity: 'critical',
+            title: `Kẹt hạn ngạch 结存数 khi báo bước "${pair.toOp}" (Quỹ đơn còn ${poolAvailable.toLocaleString()} / Tổng cần ${totalPendingNeeded.toLocaleString()} con)`,
+            detail: `Lệnh ${item.pNo} còn cần báo ${item.needed.toLocaleString()} con ở "${pair.toOp}" (đã xong "${pair.fromOp}": ${item.fromGood.toLocaleString()} con${item.toDone > 0 ? `, đã báo ${item.toDone.toLocaleString()} con` : ''}). Tuy nhiên toàn đơn ${gd} chỉ còn 结存数 = ${poolAvailable.toLocaleString()} con (转交数 ${transferableToNext.toLocaleString()} - Đã báo ${totalToConsumed.toLocaleString()}), trong khi tổng các lệnh đang chờ (${pendingNames}) cần ${totalPendingNeeded.toLocaleString()} con — THÂM HỤT CHUNG ${totalDeficit.toLocaleString()} con${shortVsPool > 0 && pendingList.length === 1 ? ` (riêng tờ này thiếu ${shortVsPool} con)` : ''}.${culpritText}`,
+            recommendation: recText
+          });
+        });
+      }
+    });
+  });
+
+  // --- RULE E2B: Batch Pool WIP Deficit Fallback (Kiểm tra theo Lô sản xuất nếu chưa phủ bởi Đơn hàng) ---
   Object.entries(batchMap).forEach(([batch, bRows]) => {
     if (!batch || batch === 'Trống') return;
 
-    // Tìm tất cả các cặp chuyển tiếp trong lô
     const opPairs = {};
     bRows.forEach(r => {
       const op = (r['报工工序'] || '').trim();
@@ -527,40 +855,50 @@ function processData(rows) {
     });
 
     Object.values(opPairs).forEach(pair => {
-      const toRows = bRows.filter(r => {
-        const rOp = (r['报工工序'] || '').trim();
-        return rOp.includes(pair.toOp) || pair.toOp.includes(rOp);
-      });
+      const nonWhFromRows = pair.fromRows.filter(r => !(r['仓库'] || '').trim());
+      const toRows = bRows.filter(r => opsMatch(r['报工工序'], pair.toOp));
+      if (nonWhFromRows.length === 0 || toRows.length === 0) return;
 
-      const sumFromGood = pair.fromRows.reduce((acc, r) => acc + (parseInt(r['良品数'], 10) || 0), 0);
-      const sumToConsumed = toRows.reduce((acc, r) => acc + (parseInt(r['良品数'], 10) || 0) + (parseInt(r['不良待判数'], 10) || 0), 0);
+      const sumFromGood = nonWhFromRows.reduce((acc, r) => acc + parseQty(r['良品数']), 0);
+      const sumToConsumed = toRows.reduce((acc, r) => acc + parseQty(r['良品数']) + parseQty(r['不良待判数']), 0);
       const available = sumFromGood - sumToConsumed;
 
-      const doneFromPnos = new Set(pair.fromRows.map(r => (r['派工单号'] || '').trim()));
-      const doneToPnos = new Set(toRows.map(r => (r['派工单号'] || '').trim()));
-      const pendingPnos = Array.from(doneFromPnos).filter(p => p && !doneToPnos.has(p));
+      const doneFromPnos = Array.from(new Set(pair.fromRows.map(r => (r['派工单号'] || '').trim()).filter(Boolean)));
+      doneFromPnos.forEach(pNo => {
+        if (poolDeficitCovered.has(`${pNo}::${pair.toOp}`)) return;
+        const pGd = dispatchMap[pNo]?.gd;
+        if (pGd && poolCheckedByGd.has(`${pGd}::${pair.toOp}`)) return;
 
-      pendingPnos.forEach(pNo => {
-        const fromRow = pair.fromRows.find(r => (r['派工单号'] || '').trim() === pNo);
-        const needed = parseInt(fromRow['良品数'], 10) || 0;
+        const aggData = dispatchOpAgg[pNo];
+        const fromAgg = aggData?.findAgg(pair.fromOp);
+        const toAgg = aggData?.findAgg(pair.toOp);
+        const toDone = toAgg ? toAgg.totalConsumed : 0;
+        if (!fromAgg || toDone > 0) return;
 
+        const routing = pGd ? (routings[pGd] || []) : [];
+        const toStepIdx = routing.findIndex(s => opsMatch(s, pair.toOp));
+        if (toStepIdx >= 0 && routing.slice(toStepIdx + 1).some(laterStep => Boolean(aggData.findAgg(laterStep)))) {
+          return;
+        }
+
+        const needed = fromAgg.totalGood;
         if (available < needed) {
           const deficit = needed - available;
-          const culprit = overConsumedEvents.find(e => e.batch === batch && (e.opCurr.includes(pair.toOp) || pair.toOp.includes(e.opCurr)));
-          const culpritInfo = culprit 
+          const culprit = overConsumedEvents.find(e => e.batch === batch && opsMatch(e.opCurr, pair.toOp));
+          const culpritInfo = culprit
             ? ` (do lệnh ${culprit.pNo} tại dòng #${culprit.rowNum} báo tiêu hao vượt ${culprit.excess} con)`
             : '';
 
           anomalies.push({
             id: `Q-DEFICIT-${pNo}-${pair.toOp}`,
-            rowNum: fromRow._rowNum,
+            rowNum: fromAgg.rowNums[0],
             pNo,
             op: `${pair.fromOp} ➔ ${pair.toOp}`,
             category: 'quantity',
             severity: 'critical',
             title: `Thiếu hụt số lượng khả dụng khi tạo bước tiếp theo (Chỉ còn ${available}/${needed} con)`,
             detail: `Lệnh ${pNo} đã hoàn thành bước "${pair.fromOp}" với ${needed} con, nhưng khi tạo bước tiếp theo "${pair.toOp}", lô chung ${batch} chỉ còn ${available} con khả dụng (thiếu ${deficit} con)${culpritInfo}.`,
-            recommendation: culprit 
+            recommendation: culprit
               ? `Điều chỉnh lại phiếu ${culprit.ticketNo} của lệnh ${culprit.pNo} (sửa Bất lương về 0 hoặc giảm Lương phẩm) để hoàn trả ${deficit} con cho lệnh ${pNo}.`
               : `Kiểm tra lại số lượng xuất/tiêu hao của các lệnh trước trong cùng lô ${batch}.`
           });
@@ -835,14 +1173,27 @@ function openDispatchTimeline(pNo) {
     recordedMap[op].push(r);
   });
 
-  // Kiểm tra lệnh này có đang bị lỗi kẹt hạn ngạch số lượng không
-  const deficitAnomalies = analyzedResults.anomalies.filter(a => a.pNo === pNo && a.id.startsWith('Q-DEFICIT'));
+  // Lấy tất cả lỗi liên quan đến lệnh PGD này để hiển thị trực tiếp trên từng bước Routing
+  const pNoAnomalies = analyzedResults.anomalies.filter(a => a.pNo === pNo);
+  const deficitAnomalies = pNoAnomalies.filter(a => a.id.startsWith('Q-DEFICIT'));
+
+  function getAnomaliesForStep(stepName) {
+    return pNoAnomalies.filter(a => {
+      if (a.op && a.op.includes('➔')) {
+        const targetOp = a.op.split('➔')[1];
+        return opsMatch(targetOp, stepName);
+      }
+      return opsMatch(a.op, stepName);
+    });
+  }
 
   const timelineContainer = document.getElementById('timelineContainer');
   timelineContainer.innerHTML = standardSteps.map((stepName, stepIdx) => {
-    // Tìm bản ghi tương ứng
-    const matchKey = Object.keys(recordedMap).find(k => k.includes(stepName) || stepName.includes(k));
+    // Tìm bản ghi tương ứng (ưu tiên khớp chính xác)
+    const matchKey = Object.keys(recordedMap).find(k => k.trim() === stepName.trim())
+      || Object.keys(recordedMap).find(k => opsMatch(k, stepName));
     const records = matchKey ? recordedMap[matchKey] : null;
+    const stepAnomalies = getAnomaliesForStep(stepName);
 
     let nodeClass = 'node-ok';
     let nodeIcon = '✓';
@@ -851,12 +1202,15 @@ function openDispatchTimeline(pNo) {
 
     if (!records || records.length === 0) {
       // Kiểm tra xem bước này có đang bị thâm hụt số lượng không
-      const defAnomaly = deficitAnomalies.find(a => a.op.includes(stepName) || stepName.includes(a.op));
+      const defAnomaly = deficitAnomalies.find(a => {
+        const targetOp = a.op.includes('➔') ? a.op.split('➔')[1] : a.op;
+        return opsMatch(targetOp, stepName);
+      });
 
       if (defAnomaly) {
         nodeClass = 'node-warning';
         nodeIcon = '!';
-        statusText = `<span style="color: #f43f5e; font-weight: 700;">⚠️ KẸT HẠN NGẠCH (Thiếu số lượng khả dụng)</span>`;
+        statusText = `<span style="color: #f43f5e; font-weight: 700;">⚠️ KẸT HẠN NGẠCH 结存数 (Thiếu số lượng chuyển giao)</span>`;
         detailsHtml = `
           <div style="padding: 8px 12px; background: rgba(244, 63, 94, 0.1); border-left: 3px solid #f43f5e; border-radius: 6px; margin-top: 5px;">
             <div style="font-weight: 600; color: #fca5a5; font-size: 12px;">${escapeHtml(defAnomaly.title)}</div>
@@ -871,28 +1225,62 @@ function openDispatchTimeline(pNo) {
         detailsHtml = `<span style="color: #fda4af;">Lệnh này chưa có bản ghi báo công cho công đoạn này.</span>`;
       }
     } else {
-      const rec = records[0];
-      const isDuplicate = records.length > 1;
+      const sortedRecs = [...records].sort((a, b) => {
+        const tA = new Date(a['录单日期'] || a['开工时间'] || 0).getTime();
+        const tB = new Date(b['录单日期'] || b['开工时间'] || 0).getTime();
+        return tA - tB;
+      });
+      const rec = sortedRecs[0];
+      const sumGood = sortedRecs.reduce((acc, x) => acc + parseQty(x['良品数']), 0);
+      const sumDefect = sortedRecs.reduce((acc, x) => acc + parseQty(x['不良待判数']), 0);
+      const warehouses = Array.from(new Set(sortedRecs.map(x => (x['仓库'] || '').trim()).filter(Boolean)));
+      const creators = Array.from(new Set(sortedRecs.map(x => (x['创建人'] || '').trim()).filter(Boolean)));
       const weight = rec['单重'] ? rec['单重'] + ' g' : '--';
-      const goodQty = rec['良品数'] !== undefined ? rec['良品数'] + ' con đạt' : '--';
-      const defectQty = parseInt(rec['不良待判数'], 10) || 0;
-      const dateStr = rec['录单日期'] ? formatDate(rec['录单日期']) : '--';
+      const dateStr = sortedRecs.map(x => x['录单日期'] ? formatDate(x['录单日期']) : '').filter(Boolean).join(' / ') || '--';
 
-      if (isDuplicate) {
+      const isSplit = sortedRecs.length > 1;
+      const goodSummary = isSplit
+        ? `${sumGood.toLocaleString()} con đạt (${sortedRecs.map(x => parseQty(x['良品数'])).join(' + ')})`
+        : `${sumGood.toLocaleString()} con đạt`;
+
+      const hasCritical = stepAnomalies.some(a => a.severity === 'critical');
+      const hasWarning = stepAnomalies.some(a => a.severity === 'warning');
+
+      if (hasCritical) {
+        nodeClass = 'node-bypass';
+        nodeIcon = '!';
+        statusText = `<span style="color: #fb7185; font-weight: 700;">⚠️ Lỗi tại công đoạn (${stepAnomalies.length})</span>`;
+      } else if (hasWarning) {
         nodeClass = 'node-warning';
         nodeIcon = '!';
-        statusText = `<span style="color: #fbbf24; font-weight: 700;">Trùng lặp ${records.length} lần!</span>`;
+        statusText = `<span style="color: #fbbf24; font-weight: 700;">⚠️ Cảnh báo (${isSplit ? `Cộng dồn ${sortedRecs.length} phiếu` : 'Chưa báo đủ'})</span>`;
+      } else if (isSplit) {
+        statusText = `<span style="color: #34d399; font-weight: 600;">Đã hoàn thành (Cộng dồn ${sortedRecs.length} phiếu ✓)</span>`;
       }
+
+      const ticketsHtml = sortedRecs
+        .map(x => `${escapeHtml(x['报工单号'] || '--')} (#${x._rowNum}: ${parseQty(x['良品数'])}đ${parseQty(x['不良待判数']) > 0 ? '+' + parseQty(x['不良待判数']) + 'p' : ''})`)
+        .join(', ');
+
+      const stepAlertsHtml = stepAnomalies.map(a => `
+        <div style="padding: 8px 12px; background: ${a.severity === 'critical' ? 'rgba(244, 63, 94, 0.1)' : 'rgba(245, 158, 11, 0.1)'}; border-left: 3px solid ${a.severity === 'critical' ? '#f43f5e' : '#f59e0b'}; border-radius: 6px; margin-top: 6px;">
+          <div style="font-weight: 600; color: ${a.severity === 'critical' ? '#fca5a5' : '#fcd34d'}; font-size: 12px;">${escapeHtml(a.title)}</div>
+          <div style="font-size: 11.5px; color: #cbd5e1; margin-top: 2px;">${escapeHtml(a.detail)}</div>
+          <div style="font-size: 11px; color: #38bdf8; margin-top: 4px;">💡 ${escapeHtml(a.recommendation)}</div>
+        </div>
+      `).join('');
 
       detailsHtml = `
         <div class="timeline-details">
-          <span>📦 Lương phẩm: <strong>${goodQty}</strong></span>
-          ${defectQty > 0 ? `<span style="color: #f43f5e;">❌ Bất lương: <strong>${defectQty} con phế</strong></span>` : ''}
-          <span>⚖️ Đơn trọng: <strong>${weight}</strong></span>
-          <span>📅 Ngày nhập: <strong>${dateStr}</strong></span>
-          <span>👤 Người nhập: <strong>${rec['创建人'] || '--'}</strong></span>
-          <span>📄 Phiếu: <strong>${rec['报工单号'] || '--'}</strong> (Dòng #${records.map(x => x._rowNum).join(', #')})</span>
+          <span>📦 Lương phẩm: <strong>${goodSummary}</strong></span>
+          ${sumDefect > 0 ? `<span style="color: #f43f5e;">❌ Bất lương: <strong>${sumDefect.toLocaleString()} con phế</strong></span>` : ''}
+          ${warehouses.length > 0 ? `<span style="color: #fbbf24;">🏪 Kho: <strong>${escapeHtml(warehouses.join(', '))}</strong></span>` : ''}
+          <span>⚖️ Đơn trọng: <strong>${escapeHtml(weight)}</strong></span>
+          <span>📅 Ngày nhập: <strong>${escapeHtml(dateStr)}</strong></span>
+          <span>👤 Người nhập: <strong>${escapeHtml(creators.join(', ') || '--')}</strong></span>
+          <span>📄 Phiếu: <strong>${ticketsHtml}</strong></span>
         </div>
+        ${stepAlertsHtml}
       `;
     }
 
