@@ -23,6 +23,7 @@ let analyzedResults = {
   categoryCounts: {
     all: 0,
     bypass: 0,
+    wip: 0,
     duplicate: 0,
     quantity: 0,
     ticket: 0
@@ -754,7 +755,9 @@ function processData(rows) {
 
       // 2) Tính quỹ 转交数 / 结存数 của bước toOp trên toàn đơn hàng 工单号
       const transferableToNext = nonWarehouseFromRows.reduce((acc, r) => acc + parseQty(r['良品数']), 0);
-      const totalToConsumed = toRows.reduce((acc, r) => acc + parseQty(r['良品数']) + parseQty(r['不良待判数']), 0);
+      const totalToGood = toRows.reduce((acc, r) => acc + parseQty(r['良品数']), 0);
+      const totalToDefect = toRows.reduce((acc, r) => acc + parseQty(r['不良待判数']), 0);
+      const totalToConsumed = totalToGood + totalToDefect;
       const poolAvailable = transferableToNext - totalToConsumed; // Tương ứng cột 结存数 trên ERP
 
       const toStepIdx = routing.findIndex(s => opsMatch(s, pair.toOp));
@@ -833,6 +836,27 @@ function processData(rows) {
             title: `Kẹt hạn ngạch 结存数 khi báo bước "${pair.toOp}" (Quỹ đơn còn ${poolAvailable.toLocaleString()} / Tổng cần ${totalPendingNeeded.toLocaleString()} con)`,
             detail: `Lệnh ${item.pNo} còn cần báo ${item.needed.toLocaleString()} con ở "${pair.toOp}" (đã xong "${pair.fromOp}": ${item.fromGood.toLocaleString()} con${item.toDone > 0 ? `, đã báo ${item.toDone.toLocaleString()} con` : ''}). Tuy nhiên toàn đơn ${gd} chỉ còn 结存数 = ${poolAvailable.toLocaleString()} con (转交数 ${transferableToNext.toLocaleString()} - Đã báo ${totalToConsumed.toLocaleString()}), trong khi tổng các lệnh đang chờ (${pendingNames}) cần ${totalPendingNeeded.toLocaleString()} con — THÂM HỤT CHUNG ${totalDeficit.toLocaleString()} con${shortVsPool > 0 && pendingList.length === 1 ? ` (riêng tờ này thiếu ${shortVsPool} con)` : ''}.${culpritText}`,
             recommendation: recText
+          });
+        });
+      } else if (pendingList.length > 0 && poolAvailable >= totalPendingNeeded && toRows.length > 0) {
+        // 3) Phát hiện các lệnh PGD đang bị tồn (đã xong fromOp nhưng chưa báo công ở toOp dù toOp đã chạy trên chuyền)
+        const unreportedList = pendingList.filter(item => item.toDone === 0);
+        const totalUnreported = unreportedList.reduce((acc, item) => acc + item.needed, 0);
+        const defectNote = totalToDefect > 0
+          ? ` + ${totalToDefect.toLocaleString()} pcs lỗi chờ phán định (不良待判数)`
+          : '';
+
+        unreportedList.forEach(item => {
+          anomalies.push({
+            id: `WIP-PENDING-${item.pNo}-${pair.toOp}`,
+            rowNum: item.rowNum,
+            pNo: item.pNo,
+            op: `${pair.fromOp} ➔ ${pair.toOp}`,
+            category: 'wip',
+            severity: 'warning',
+            title: `Tồn ${item.needed.toLocaleString()} pcs chờ báo công tại "${pair.toOp}"`,
+            detail: `Lệnh ${item.pNo} đã báo công xong "${pair.fromOp}" (${item.fromGood.toLocaleString()} pcs), nhưng chưa có báo công ở "${pair.toOp}" (0 pcs) ➔ Tồn tại "${pair.toOp}": ${item.needed.toLocaleString()} pcs. Tổng đơn ${gd}: "${pair.fromOp}" đạt ${transferableToNext.toLocaleString()} pcs; "${pair.toOp}" đã báo ${totalToGood.toLocaleString()} pcs đạt${defectNote} (tiêu hao ${totalToConsumed.toLocaleString()} pcs); tổng tồn chưa báo công tại "${pair.toOp}": ${totalUnreported.toLocaleString()} pcs (${unreportedList.length} lệnh).`,
+            recommendation: `Kiểm tra tiến độ thực tế của lệnh ${item.pNo} tại công đoạn "${pair.toOp}" (${item.needed.toLocaleString()} pcs) và bổ sung phiếu báo công khi hoàn thành.`
           });
         });
       }
@@ -934,6 +958,7 @@ function processData(rows) {
   const categoryCounts = {
     all: anomalies.length,
     bypass: anomalies.filter(a => a.category === 'bypass').length,
+    wip: anomalies.filter(a => a.category === 'wip').length,
     duplicate: anomalies.filter(a => a.category === 'duplicate').length,
     quantity: anomalies.filter(a => a.category === 'quantity').length,
     ticket: anomalies.filter(a => a.category === 'ticket').length
@@ -1123,6 +1148,7 @@ function getCategoryBadge(cat) {
   switch (cat) {
     case 'weight': return '<span class="badge badge-danger">⚖️ Đơn trọng</span>';
     case 'bypass': return '<span class="badge badge-danger">🔀 Nhảy cóc</span>';
+    case 'wip': return '<span class="badge badge-warning">⏳ Tồn công đoạn</span>';
     case 'duplicate': return '<span class="badge badge-danger">🔁 Trùng lặp</span>';
     case 'time': return '<span class="badge badge-warning">⏱️ Ngược thời gian</span>';
     case 'quantity': return '<span class="badge badge-danger">🔢 Sai số lượng</span>';
@@ -1176,6 +1202,7 @@ function openDispatchTimeline(pNo) {
   // Lấy tất cả lỗi liên quan đến lệnh PGD này để hiển thị trực tiếp trên từng bước Routing
   const pNoAnomalies = analyzedResults.anomalies.filter(a => a.pNo === pNo);
   const deficitAnomalies = pNoAnomalies.filter(a => a.id.startsWith('Q-DEFICIT'));
+  const wipAnomalies = pNoAnomalies.filter(a => a.id.startsWith('WIP-PENDING'));
 
   function getAnomaliesForStep(stepName) {
     return pNoAnomalies.filter(a => {
@@ -1201,8 +1228,12 @@ function openDispatchTimeline(pNo) {
     let detailsHtml = '';
 
     if (!records || records.length === 0) {
-      // Kiểm tra xem bước này có đang bị thâm hụt số lượng không
+      // Kiểm tra xem bước này có đang bị thâm hụt số lượng hoặc tồn chờ báo công không
       const defAnomaly = deficitAnomalies.find(a => {
+        const targetOp = a.op.includes('➔') ? a.op.split('➔')[1] : a.op;
+        return opsMatch(targetOp, stepName);
+      });
+      const wipAnomaly = wipAnomalies.find(a => {
         const targetOp = a.op.includes('➔') ? a.op.split('➔')[1] : a.op;
         return opsMatch(targetOp, stepName);
       });
@@ -1216,6 +1247,17 @@ function openDispatchTimeline(pNo) {
             <div style="font-weight: 600; color: #fca5a5; font-size: 12px;">${escapeHtml(defAnomaly.title)}</div>
             <div style="font-size: 11.5px; color: #cbd5e1; margin-top: 2px;">${escapeHtml(defAnomaly.detail)}</div>
             <div style="font-size: 11px; color: #38bdf8; margin-top: 4px;">💡 ${escapeHtml(defAnomaly.recommendation)}</div>
+          </div>
+        `;
+      } else if (wipAnomaly) {
+        nodeClass = 'node-warning';
+        nodeIcon = '⏳';
+        statusText = `<span style="color: #fbbf24; font-weight: 700;">⏳ ĐANG TỒN CHỜ BÁO CÔNG (WIP)</span>`;
+        detailsHtml = `
+          <div style="padding: 8px 12px; background: rgba(245, 158, 11, 0.1); border-left: 3px solid #f59e0b; border-radius: 6px; margin-top: 5px;">
+            <div style="font-weight: 600; color: #fde68a; font-size: 12px;">${escapeHtml(wipAnomaly.title)}</div>
+            <div style="font-size: 11.5px; color: #cbd5e1; margin-top: 2px;">${escapeHtml(wipAnomaly.detail)}</div>
+            <div style="font-size: 11px; color: #38bdf8; margin-top: 4px;">💡 ${escapeHtml(wipAnomaly.recommendation)}</div>
           </div>
         `;
       } else {
