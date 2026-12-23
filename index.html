@@ -86,6 +86,10 @@
             <span>Dung lượng:</span>
             <strong id="infoFileSize">0 KB</strong>
           </div>
+          <div class="spec-item">
+            <span>Đơn hàng (GD):</span>
+            <span id="infoGdTags" style="display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center;">--</span>
+          </div>
         </div>
         <div class="status-badge" style="background: rgba(99, 102, 241, 0.15); border-color: rgba(99, 102, 241, 0.3); color: #a5b4fc;">
           <span>✓ Đã hoàn tất đối soát logic</span>
@@ -161,6 +165,9 @@
       <button class="tab-btn" data-category="wip">
         ⏳ Tồn công đoạn (WIP) <span class="tab-count" id="count-wip">0</span>
       </button>
+      <button class="tab-btn" data-category="outsource">
+        🏭 Gia công ngoài <span class="tab-count" id="count-outsource">0</span>
+      </button>
       <button class="tab-btn" data-category="duplicate">
         🔁 Trùng lặp công đoạn <span class="tab-count" id="count-duplicate">0</span>
       </button>
@@ -183,10 +190,15 @@
       </div>
 
       <div class="toolbar-actions">
+        <select id="gdFilter" class="btn btn-secondary" style="padding: 9px 14px; outline: none;">
+          <option value="all">Tất cả đơn hàng (GD)</option>
+        </select>
+
         <select id="severityFilter" class="btn btn-secondary" style="padding: 9px 14px; outline: none;">
           <option value="all">Mọi mức độ</option>
           <option value="critical">Chỉ lỗi nghiêm trọng (Critical)</option>
           <option value="warning">Chỉ cảnh báo (Warning)</option>
+          <option value="info">Chỉ Gia công ngoài (Info)</option>
         </select>
 
         <button class="btn btn-secondary" id="btnCopyErrors" type="button" title="Sao chép báo cáo lỗi vào Clipboard">
@@ -215,7 +227,7 @@
           <thead>
             <tr>
               <th style="width: 55px; text-align: center;">STT</th>
-              <th style="width: 170px;">Mã Lệnh PGD</th>
+              <th style="width: 185px;">Mã Lệnh PGD & GD</th>
               <th style="width: 110px;">Dòng Excel</th>
               <th style="width: 220px;">Công đoạn & Phân loại</th>
               <th>Mô tả chi tiết vi phạm & Khuyến nghị</th>

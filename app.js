@@ -24,6 +24,7 @@ let analyzedResults = {
     all: 0,
     bypass: 0,
     wip: 0,
+    outsource: 0,
     duplicate: 0,
     quantity: 0,
     ticket: 0
@@ -33,6 +34,7 @@ let analyzedResults = {
 let currentFilter = 'all';
 let currentSearch = '';
 let currentSeverity = 'all';
+let currentGd = 'all';
 
 // DOM Elements
 document.addEventListener('DOMContentLoaded', () => {
@@ -48,6 +50,7 @@ function initEventListeners() {
   const btnCopyErrors = document.getElementById('btnCopyErrors');
   const searchInput = document.getElementById('searchInput');
   const severityFilter = document.getElementById('severityFilter');
+  const gdFilter = document.getElementById('gdFilter');
   const modalClose = document.getElementById('modalClose');
   const modalOverlay = document.getElementById('modalOverlay');
 
@@ -140,6 +143,13 @@ function initEventListeners() {
     });
   }
 
+  if (gdFilter) {
+    gdFilter.addEventListener('change', (e) => {
+      currentGd = e.target.value;
+      renderTable();
+    });
+  }
+
   // Modal
   if (modalClose) {
     modalClose.addEventListener('click', closeModal);
@@ -228,8 +238,14 @@ function clearData() {
     batchMap: {},
     workOrderMap: {},
     inferredRoutings: {},
-    categoryCounts: { all: 0, bypass: 0, duplicate: 0, quantity: 0, ticket: 0 }
+    externalOpsByGd: {},
+    categoryCounts: { all: 0, bypass: 0, wip: 0, outsource: 0, duplicate: 0, quantity: 0, ticket: 0 }
   };
+  currentGd = 'all';
+  const gdFilter = document.getElementById('gdFilter');
+  if (gdFilter) gdFilter.innerHTML = '<option value="all">Tất cả đơn hàng (GD)</option>';
+  const infoGdTags = document.getElementById('infoGdTags');
+  if (infoGdTags) infoGdTags.textContent = '--';
   document.getElementById('fileLoadedInfo').style.display = 'none';
   renderKPIs();
   renderFilterCounts();
@@ -436,6 +452,18 @@ function processData(rows) {
 
   // 2. Học động chuỗi Routing công nghệ cho từng Đơn hàng & cộng dồn từng công đoạn theo PGD
   const { workOrderMap, routings } = buildDynamicRoutings(rows);
+  const activeRoutings = {};
+  const externalOpsByGd = {};
+  Object.entries(workOrderMap).forEach(([gd, gdRows]) => {
+    const seq = routings[gd] || [];
+    activeRoutings[gd] = seq.filter(step => gdRows.some(r => opsMatch(r['报工工序'], step)));
+    let lastActiveIdx = -1;
+    seq.forEach((step, idx) => {
+      if (gdRows.some(r => opsMatch(r['报工工序'], step))) lastActiveIdx = idx;
+    });
+    externalOpsByGd[gd] = seq.filter((step, idx) => idx < lastActiveIdx && !gdRows.some(r => opsMatch(r['报工工序'], step)));
+  });
+
   Object.entries(dispatchMap).forEach(([pNo, group]) => {
     dispatchOpAgg[pNo] = aggregateDispatchOps(group.rows);
   });
@@ -532,7 +560,8 @@ function processData(rows) {
   Object.entries(dispatchMap).forEach(([pNo, group]) => {
     if (!pNo || pNo === 'Trống') return;
     const gd = group.gd;
-    const routing = routings[gd] || [];
+    // Chỉ kiểm tra nhảy cóc trên các công đoạn nội bộ thực tế có báo công trong đơn hàng (bỏ qua bước gia công ngoài không có dòng báo công)
+    const routing = activeRoutings[gd] || routings[gd] || [];
     if (routing.length < 2) return;
 
     const aggData = dispatchOpAgg[pNo];
@@ -838,28 +867,162 @@ function processData(rows) {
             recommendation: recText
           });
         });
-      } else if (pendingList.length > 0 && poolAvailable >= totalPendingNeeded && toRows.length > 0) {
-        // 3) Phát hiện các lệnh PGD đang bị tồn (đã xong fromOp nhưng chưa báo công ở toOp dù toOp đã chạy trên chuyền)
-        const unreportedList = pendingList.filter(item => item.toDone === 0);
-        const totalUnreported = unreportedList.reduce((acc, item) => acc + item.needed, 0);
-        const defectNote = totalToDefect > 0
-          ? ` + ${totalToDefect.toLocaleString()} pcs lỗi chờ phán định (不良待判数)`
+      }
+    });
+  });
+
+  // --- RULE E2C: Active Routing WIP Pending Detection (Phát hiện hàng tồn chưa báo công / báo thiếu giữa các công đoạn thực tế, kể cả khi qua bước gia công ngoài) ---
+  Object.entries(gdRowMap).forEach(([gd, gdRows]) => {
+    if (!gd || gd === 'Trống') return;
+    const routing = routings[gd] || [];
+    const activeRouting = activeRoutings[gd] || [];
+    if (activeRouting.length < 2) return;
+
+    for (let i = 0; i < activeRouting.length - 1; i++) {
+      const fromOp = activeRouting[i];
+      const toOp = activeRouting[i + 1];
+      const fromFullIdx = routing.findIndex(s => opsMatch(s, fromOp));
+      const toFullIdx = routing.findIndex(s => opsMatch(s, toOp));
+      const bridgedExternalOps = (fromFullIdx >= 0 && toFullIdx > fromFullIdx + 1)
+        ? routing.slice(fromFullIdx + 1, toFullIdx).filter(s => !gdRows.some(r => opsMatch(r['报工工序'], s)))
+        : [];
+
+      // Nếu cặp này đã bị cảnh báo thâm hụt quỹ 结存数 (Q-DEFICIT) ở RULE E2A thì bỏ qua để tránh trùng
+      if (poolCheckedByGd.has(`${gd}::${toOp}`)) {
+        const hasDeficitForToOp = anomalies.some(a => a.id.startsWith('Q-DEFICIT-') && a.id.endsWith(`-${toOp}`) && dispatchMap[a.pNo]?.gd === gd);
+        if (hasDeficitForToOp) continue;
+      }
+
+      const allFromRows = gdRows.filter(r => opsMatch(r['报工工序'], fromOp));
+      const toRows = gdRows.filter(r => opsMatch(r['报工工序'], toOp));
+      if (allFromRows.length === 0 || toRows.length === 0) continue;
+
+      const totalFromGood = allFromRows.reduce((acc, r) => acc + parseQty(r['良品数']), 0);
+      const totalToGood = toRows.reduce((acc, r) => acc + parseQty(r['良品数']), 0);
+      const totalToDefect = toRows.reduce((acc, r) => acc + parseQty(r['不良待判数']), 0);
+      const totalToConsumed = totalToGood + totalToDefect;
+
+      const pnosInFrom = Array.from(new Set(allFromRows.map(r => (r['派工单号'] || '').trim()).filter(Boolean)));
+      const wipList = [];
+
+      pnosInFrom.forEach(pNo => {
+        const aggData = dispatchOpAgg[pNo];
+        if (!aggData) return;
+        const fromAgg = aggData.findAgg(fromOp);
+        if (!fromAgg || fromAgg.totalGood <= 0) return;
+
+        const toAgg = aggData.findAgg(toOp);
+        const toGood = toAgg ? toAgg.totalGood : 0;
+        const toDefect = toAgg ? toAgg.totalDefect : 0;
+        const toDone = toAgg ? toAgg.totalConsumed : 0;
+        const needed = fromAgg.totalGood - toDone;
+        if (needed <= 0) return;
+
+        // Chỉ bỏ qua nếu hoàn toàn chưa báo toOp (toDone === 0) nhưng đã báo bước sau toOp (tức lỗi Nhảy cóc ở RULE C)
+        if (toDone === 0) {
+          const hasStepAfterTo = activeRouting.slice(i + 2).some(laterStep => Boolean(aggData.findAgg(laterStep)));
+          if (hasStepAfterTo) return;
+        }
+
+        wipList.push({
+          pNo,
+          rowNum: toAgg ? toAgg.rowNums[0] : fromAgg.rowNums[0],
+          fromGood: fromAgg.totalGood,
+          toGood,
+          toDefect,
+          toDone,
+          needed
+        });
+      });
+
+      if (wipList.length === 0) continue;
+
+      const totalWipNeeded = wipList.reduce((acc, item) => acc + item.needed, 0);
+      const defectNote = totalToDefect > 0
+        ? ` + ${totalToDefect.toLocaleString()} pcs lỗi chờ phán định (不良待判数)`
+        : '';
+
+      wipList.forEach(item => {
+        const itemReportedDesc = item.toDone > 0
+          ? `${item.toDone.toLocaleString()} pcs (${item.toGood.toLocaleString()} pcs đạt${item.toDefect > 0 ? ` + ${item.toDefect.toLocaleString()} pcs lỗi chờ phán định 不良待判数` : ''})`
+          : '0 pcs';
+
+        anomalies.push({
+          id: `WIP-PENDING-${item.pNo}-${toOp}`,
+          rowNum: item.rowNum,
+          pNo: item.pNo,
+          op: `${fromOp} ➔ ${toOp}`,
+          externalOps: bridgedExternalOps,
+          category: 'wip',
+          severity: 'warning',
+          title: `Tồn ${item.needed.toLocaleString()} pcs chờ báo công tại "${toOp}"`,
+          detail: `Lệnh ${item.pNo} chuyển từ "${fromOp}" (${item.fromGood.toLocaleString()} pcs)${bridgedExternalOps.length > 0 ? ` ➔ qua gia công ngoài (${bridgedExternalOps.join(', ')})` : ''}, đã báo công tại "${toOp}": ${itemReportedDesc} ➔ Còn tồn chưa báo công: ${item.needed.toLocaleString()} pcs. Tổng đơn ${gd}: "${fromOp}" đạt ${totalFromGood.toLocaleString()} pcs; "${toOp}" đã báo ${totalToGood.toLocaleString()} pcs đạt${defectNote} (tiêu hao ${totalToConsumed.toLocaleString()} pcs); tổng tồn tại "${toOp}": ${totalWipNeeded.toLocaleString()} pcs (${wipList.length} lệnh).`,
+          recommendation: `Kiểm tra tiến độ thực tế của lệnh ${item.pNo} tại công đoạn "${toOp}" (${item.needed.toLocaleString()} pcs) và bổ sung phiếu báo công khi hoàn thành.`
+        });
+      });
+    }
+  });
+
+  // --- RULE G: Outsourced Step Tracking (Hiển thị toàn bộ các lệnh có chuyển sang công đoạn Gia công ngoài) ---
+  Object.entries(gdRowMap).forEach(([gd, gdRows]) => {
+    if (!gd || gd === 'Trống') return;
+    const extOps = externalOpsByGd[gd] || [];
+    if (extOps.length === 0) return;
+
+    const routing = routings[gd] || [];
+    const activeRouting = activeRoutings[gd] || [];
+
+    extOps.forEach(extOp => {
+      const extRowsFrom = gdRows.filter(r => opsMatch(r['下一工序'], extOp));
+      if (extRowsFrom.length === 0) return;
+
+      const extIdx = routing.findIndex(s => opsMatch(s, extOp));
+      const nextActiveOp = extIdx >= 0
+        ? routing.slice(extIdx + 1).find(s => activeRouting.some(a => opsMatch(a, s)))
+        : null;
+
+      const pnoGroups = {};
+      extRowsFrom.forEach(r => {
+        const pNo = (r['派工单号'] || '').trim() || 'KHÔNG CÓ MÃ PGD';
+        if (!pnoGroups[pNo]) pnoGroups[pNo] = [];
+        pnoGroups[pNo].push(r);
+      });
+
+      Object.entries(pnoGroups).forEach(([pNo, pRows]) => {
+        const fromOp = (pRows[0]['报工工序'] || '').trim();
+        const sentQty = pRows.reduce((acc, r) => acc + parseQty(r['良品数']), 0);
+        const warehouses = Array.from(new Set(pRows.map(r => (r['仓库'] || '').trim()).filter(Boolean)));
+        const rowNums = pRows.map(r => r._rowNum);
+        const tickets = Array.from(new Set(pRows.map(r => (r['报工单号'] || '').trim()).filter(Boolean)));
+
+        const aggData = dispatchOpAgg[pNo];
+        const nextAgg = nextActiveOp && aggData ? aggData.findAgg(nextActiveOp) : null;
+        const returnedGood = nextAgg ? nextAgg.totalGood : 0;
+        const returnedDefect = nextAgg ? nextAgg.totalDefect : 0;
+        const returnedConsumed = nextAgg ? nextAgg.totalConsumed : 0;
+        const pendingReturn = Math.max(0, sentQty - returnedConsumed);
+
+        const whText = warehouses.length > 0 ? ` (qua kho: ${warehouses.join(', ')})` : '';
+        const nextText = nextActiveOp
+          ? ` Đã về "${nextActiveOp}": ${returnedConsumed.toLocaleString()} pcs (${returnedGood.toLocaleString()} đạt${returnedDefect > 0 ? ` + ${returnedDefect.toLocaleString()} lỗi` : ''})${pendingReturn > 0 ? `, còn lại ${pendingReturn.toLocaleString()} pcs chưa báo về` : ' — đã về đủ'}.`
           : '';
 
-        unreportedList.forEach(item => {
-          anomalies.push({
-            id: `WIP-PENDING-${item.pNo}-${pair.toOp}`,
-            rowNum: item.rowNum,
-            pNo: item.pNo,
-            op: `${pair.fromOp} ➔ ${pair.toOp}`,
-            category: 'wip',
-            severity: 'warning',
-            title: `Tồn ${item.needed.toLocaleString()} pcs chờ báo công tại "${pair.toOp}"`,
-            detail: `Lệnh ${item.pNo} đã báo công xong "${pair.fromOp}" (${item.fromGood.toLocaleString()} pcs), nhưng chưa có báo công ở "${pair.toOp}" (0 pcs) ➔ Tồn tại "${pair.toOp}": ${item.needed.toLocaleString()} pcs. Tổng đơn ${gd}: "${pair.fromOp}" đạt ${transferableToNext.toLocaleString()} pcs; "${pair.toOp}" đã báo ${totalToGood.toLocaleString()} pcs đạt${defectNote} (tiêu hao ${totalToConsumed.toLocaleString()} pcs); tổng tồn chưa báo công tại "${pair.toOp}": ${totalUnreported.toLocaleString()} pcs (${unreportedList.length} lệnh).`,
-            recommendation: `Kiểm tra tiến độ thực tế của lệnh ${item.pNo} tại công đoạn "${pair.toOp}" (${item.needed.toLocaleString()} pcs) và bổ sung phiếu báo công khi hoàn thành.`
-          });
+        anomalies.push({
+          id: `OUTSOURCE-${pNo}-${extOp}`,
+          rowNum: rowNums[0],
+          pNo,
+          gd,
+          op: `${fromOp} ➔ ${extOp}${nextActiveOp ? ` ➔ ${nextActiveOp}` : ''}`,
+          externalOps: [extOp],
+          category: 'outsource',
+          severity: 'info',
+          title: `Đi gia công ngoài "${extOp}" (${sentQty.toLocaleString()} pcs)`,
+          detail: `Lệnh ${pNo} (Dòng #${rowNums.join(', #')}, Phiếu ${tickets.join(', ') || '--'}) chuyển ${sentQty.toLocaleString()} pcs từ "${fromOp}" sang gia công ngoài "${extOp}"${whText}.${nextText}`,
+          recommendation: pendingReturn > 0 && nextActiveOp
+            ? `Theo dõi tiến độ gia công ngoài "${extOp}" và cập nhật báo công phần còn lại (${pendingReturn.toLocaleString()} pcs) tại "${nextActiveOp}".`
+            : `Theo dõi phiếu gia công ngoài "${extOp}" (không phát sinh báo công nội bộ trên MES).`
         });
-      }
+      });
     });
   });
 
@@ -959,6 +1122,7 @@ function processData(rows) {
     all: anomalies.length,
     bypass: anomalies.filter(a => a.category === 'bypass').length,
     wip: anomalies.filter(a => a.category === 'wip').length,
+    outsource: anomalies.filter(a => a.category === 'outsource').length,
     duplicate: anomalies.filter(a => a.category === 'duplicate').length,
     quantity: anomalies.filter(a => a.category === 'quantity').length,
     ticket: anomalies.filter(a => a.category === 'ticket').length
@@ -966,7 +1130,12 @@ function processData(rows) {
 
   const criticalErrors = anomalies.filter(a => a.severity === 'critical').length;
   const warnings = anomalies.filter(a => a.severity === 'warning').length;
-  const flawedDispatches = new Set(anomalies.map(a => a.pNo).filter(p => p && p !== 'Trống')).size;
+  const flawedDispatches = new Set(
+    anomalies
+      .filter(a => a.severity === 'critical' || a.severity === 'warning')
+      .map(a => a.pNo)
+      .filter(p => p && p !== 'Trống')
+  ).size;
   const totalDispatches = Object.keys(dispatchMap).filter(k => k && k !== 'Trống').length;
 
   let integrityScore = 100;
@@ -989,11 +1158,48 @@ function processData(rows) {
     batchMap,
     workOrderMap,
     inferredRoutings: routings,
+    externalOpsByGd,
     categoryCounts
   };
 
+  renderGdControls();
   renderKPIs();
   renderFilterCounts();
+  renderTable();
+}
+
+function renderGdControls() {
+  const gds = Object.keys(analyzedResults.workOrderMap || {}).filter(g => g && g !== 'Trống').sort();
+  currentGd = 'all';
+
+  const gdFilter = document.getElementById('gdFilter');
+  if (gdFilter) {
+    gdFilter.innerHTML = '<option value="all">Tất cả đơn hàng (GD: ' + gds.length + ')</option>' +
+      gds.map(gd => `<option value="${escapeHtml(gd)}">${escapeHtml(gd)}</option>`).join('');
+    gdFilter.value = 'all';
+  }
+
+  const infoGdTags = document.getElementById('infoGdTags');
+  if (infoGdTags) {
+    if (gds.length === 0) {
+      infoGdTags.textContent = '--';
+    } else {
+      const extMap = analyzedResults.externalOpsByGd || {};
+      infoGdTags.innerHTML = gds.map(gd => {
+        const extOps = extMap[gd] || [];
+        const extBadge = extOps.length > 0
+          ? `<span class="badge" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); font-size: 11px; cursor: pointer;" onclick="filterByGd('${escapeHtml(gd)}')" title="Đơn ${escapeHtml(gd)} có bước gia công ngoài: ${escapeHtml(extOps.join(', '))}">🏭 Gia công ngoài: ${escapeHtml(extOps.join(', '))}</span>`
+          : '';
+        return `<span class="badge badge-info" style="cursor: pointer; font-size: 11px;" onclick="filterByGd('${escapeHtml(gd)}')" title="Bấm để lọc theo ${escapeHtml(gd)}">${escapeHtml(gd)}</span>${extBadge}`;
+      }).join('');
+    }
+  }
+}
+
+function filterByGd(gd) {
+  currentGd = currentGd === gd ? 'all' : gd;
+  const gdFilter = document.getElementById('gdFilter');
+  if (gdFilter) gdFilter.value = currentGd;
   renderTable();
 }
 
@@ -1033,6 +1239,9 @@ function renderTable() {
   const tableCard = document.getElementById('tableCard');
 
   let filtered = analyzedResults.anomalies.filter(item => {
+    const itemGd = item.gd || analyzedResults.dispatchMap[item.pNo]?.gd || 'CHUNG';
+    // GD match
+    if (currentGd !== 'all' && itemGd !== currentGd) return false;
     // Category match
     if (currentFilter !== 'all' && item.category !== currentFilter) return false;
     // Severity match
@@ -1040,10 +1249,11 @@ function renderTable() {
     // Search match
     if (currentSearch) {
       const matchPNo = (item.pNo || '').toLowerCase().includes(currentSearch);
+      const matchGd = itemGd.toLowerCase().includes(currentSearch);
       const matchOp = (item.op || '').toLowerCase().includes(currentSearch);
       const matchDetail = (item.detail || '').toLowerCase().includes(currentSearch);
       const matchRow = String(item.rowNum).includes(currentSearch);
-      if (!matchPNo && !matchOp && !matchDetail && !matchRow) return false;
+      if (!matchPNo && !matchGd && !matchOp && !matchDetail && !matchRow) return false;
     }
     return true;
   });
@@ -1062,14 +1272,17 @@ function renderTable() {
 
   filtered.forEach(item => {
     const pNo = item.pNo || 'KHÔNG CÓ PGD';
+    const itemGd = item.gd || analyzedResults.dispatchMap[pNo]?.gd || '';
     if (!pMap[pNo]) {
       pMap[pNo] = {
         pNo,
+        gd: itemGd,
         items: [],
-        severity: 'warning',
+        severity: 'info',
         categories: new Set(),
         rowNums: new Set(),
-        ops: new Set()
+        ops: new Set(),
+        externalOps: new Set()
       };
       grouped.push(pMap[pNo]);
     }
@@ -1078,15 +1291,23 @@ function renderTable() {
     g.categories.add(item.category);
     if (item.rowNum) g.rowNums.add(item.rowNum);
     if (item.op) g.ops.add(item.op);
+    if (item.externalOps) item.externalOps.forEach(eo => g.externalOps.add(eo));
     if (item.severity === 'critical') g.severity = 'critical';
+    else if (item.severity === 'warning' && g.severity !== 'critical') g.severity = 'warning';
   });
 
   tbody.innerHTML = grouped.map((g, idx) => {
     const sevBadge = g.severity === 'critical' 
       ? '<span class="badge badge-danger">Lỗi Nghiêm trọng</span>' 
-      : '<span class="badge badge-warning">Cảnh báo</span>';
+      : g.severity === 'warning'
+        ? '<span class="badge badge-warning">Cảnh báo</span>'
+        : '<span class="badge badge-info">🏭 Gia công ngoài</span>';
 
     const catBadges = Array.from(g.categories).map(cat => getCategoryBadge(cat)).join(' ');
+    const extList = Array.from(g.externalOps);
+    const extBadgeHtml = extList.length > 0
+      ? `<span class="badge" style="background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35);">🏭 Gia công ngoài: ${escapeHtml(extList.join(', '))}</span>`
+      : '';
     const rowNumsList = Array.from(g.rowNums);
     const rowNumsStr = rowNumsList.length > 0 ? rowNumsList.map(r => '#' + r).join(', ') : '--';
     const opsStr = Array.from(g.ops).map(o => escapeHtml(o)).join('; ');
@@ -1126,10 +1347,11 @@ function renderTable() {
         <td style="text-align: center; font-weight: 600; color: #64748b; font-size: 13px;">${idx + 1}</td>
         <td>
           <span class="code-tag" onclick="openDispatchTimeline('${g.pNo}')" title="Bấm để xem toàn bộ routing của lệnh">${escapeHtml(g.pNo)}</span>
+          ${g.gd ? `<div style="margin-top: 5px;"><span class="badge badge-info" style="font-size: 10.5px; cursor: pointer;" onclick="filterByGd('${escapeHtml(g.gd)}')" title="Bấm để lọc theo đơn hàng ${escapeHtml(g.gd)}">${escapeHtml(g.gd)}</span></div>` : ''}
         </td>
         <td style="font-weight: 600; color: #94a3b8; font-size: 12px; line-height: 1.4;">${rowNumsStr}</td>
         <td>
-          <div style="display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 5px;">${catBadges}</div>
+          <div style="display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 5px;">${catBadges}${extBadgeHtml}</div>
           <div style="font-size: 11.5px; color: #cbd5e1; line-height: 1.3;">${opsStr}</div>
         </td>
         <td>${detailsHtml}</td>
@@ -1149,6 +1371,7 @@ function getCategoryBadge(cat) {
     case 'weight': return '<span class="badge badge-danger">⚖️ Đơn trọng</span>';
     case 'bypass': return '<span class="badge badge-danger">🔀 Nhảy cóc</span>';
     case 'wip': return '<span class="badge badge-warning">⏳ Tồn công đoạn</span>';
+    case 'outsource': return '<span class="badge badge-info">🏭 Gia công ngoài</span>';
     case 'duplicate': return '<span class="badge badge-danger">🔁 Trùng lặp</span>';
     case 'time': return '<span class="badge badge-warning">⏱️ Ngược thời gian</span>';
     case 'quantity': return '<span class="badge badge-danger">🔢 Sai số lượng</span>';
@@ -1228,7 +1451,10 @@ function openDispatchTimeline(pNo) {
     let detailsHtml = '';
 
     if (!records || records.length === 0) {
-      // Kiểm tra xem bước này có đang bị thâm hụt số lượng hoặc tồn chờ báo công không
+      // Kiểm tra xem bước này có đang bị thâm hụt số lượng, tồn chờ báo công, hoặc là bước gia công ngoài không
+      const gdRowsAll = analyzedResults.workOrderMap[gd] || [];
+      const isExternalOrUnreportedStep = gdRowsAll.length > 0 && !gdRowsAll.some(r => opsMatch(r['报工工序'], stepName));
+
       const defAnomaly = deficitAnomalies.find(a => {
         const targetOp = a.op.includes('➔') ? a.op.split('➔')[1] : a.op;
         return opsMatch(targetOp, stepName);
@@ -1260,6 +1486,11 @@ function openDispatchTimeline(pNo) {
             <div style="font-size: 11px; color: #38bdf8; margin-top: 4px;">💡 ${escapeHtml(wipAnomaly.recommendation)}</div>
           </div>
         `;
+      } else if (isExternalOrUnreportedStep) {
+        nodeClass = 'node-warning';
+        nodeIcon = '🏭';
+        statusText = '<span style="color: #38bdf8; font-weight: 700;">🏭 GIA CÔNG NGOÀI / KHÔNG BÁO CÔNG NỘI BỘ</span>';
+        detailsHtml = `<span style="color: #94a3b8;">Toàn đơn ${escapeHtml(gd)} không phát sinh dòng báo công nội bộ cho bước này (hệ thống tự động bắc cầu sang công đoạn tiếp theo).</span>`;
       } else {
         nodeClass = 'node-bypass';
         nodeIcon = '✗';
